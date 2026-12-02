@@ -130,7 +130,7 @@ func add(to, from Allocation) {
 
 // Preview replays raw evidence that belongs to the requested or an earlier
 // operating month, then subtracts the amounts already recorded in history.
-func Preview(first, cycle string, revision uint64, rows []events.Assignment, history []Snapshot) (Report, error) {
+func Preview(first, cycle string, revision uint64, c catalog.Catalog, rows []events.Assignment, history []Snapshot) (Report, error) {
 	if !ValidCycle(cycle) {
 		return Report{}, errors.New("cycle must be YYYY-MM")
 	}
@@ -147,7 +147,7 @@ func Preview(first, cycle string, revision uint64, rows []events.Assignment, his
 			eligible = append(eligible, row)
 		}
 	}
-	built := journey.Build(eligible)
+	built := journey.Build(c, eligible)
 	report := Report{
 		Cycle: cycle, SourceRevision: revision,
 		Postings: []Posting{}, Totals: make(Allocation), Issues: built.Issues,

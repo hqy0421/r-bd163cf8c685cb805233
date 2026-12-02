@@ -4,6 +4,7 @@ package journey
 import (
 	"time"
 
+	"fareweave/internal/catalog"
 	"fareweave/internal/events"
 )
 
@@ -38,7 +39,13 @@ type cursor struct {
 	index int
 }
 
-func Build(rows []events.Assignment) Result {
+// Build pairs taps into journeys. The first boarding's 90-minute window always
+// bounds a continuation. Within that window a zero-paid boarding joins the
+// current journey when the previous leg ended at the same stop, or at a
+// different stop when a one-way passage from that stop was already effective
+// at the alighting instant and the alight-to-board gap stays inside the
+// passage's admitted minutes.
+func Build(c catalog.Catalog, rows []events.Assignment) Result {
 	result := Result{Journeys: []Journey{}, Issues: []Issue{}}
 	cards := make(map[string]cursor)
 	for _, row := range rows {
@@ -78,10 +85,21 @@ func Build(rows []events.Assignment) Result {
 		if known {
 			j := &result.Journeys[current.index]
 			previous := j.Legs[len(j.Legs)-1]
-			if previous.Alight != nil && previous.Alight.Stop == row.Stop &&
-				row.Tap.At.Sub(j.FirstAt) <= TransferWindow {
-				j.Legs = append(j.Legs, Leg{Board: row, Weight: 1})
-				continue
+			if previous.Alight != nil && row.Tap.At.Sub(j.FirstAt) <= TransferWindow {
+				sameStop := previous.Alight.Stop == row.Stop
+				if sameStop {
+					j.Legs = append(j.Legs, Leg{Board: row, Weight: 1})
+					continue
+				}
+				// A different stop needs a one-way passage that was already
+				// effective when the traveller alighted, and the gap between
+				// the alight and this boarding must fall inside the range the
+				// passage admits. The journey's first-tap window is unchanged.
+				p, found := c.PassageAt(previous.Alight.Stop, row.Stop, previous.Alight.Tap.At)
+				if found && row.Tap.At.Sub(previous.Alight.Tap.At) <= time.Duration(p.MaxMinutes)*time.Minute {
+					j.Legs = append(j.Legs, Leg{Board: row, Weight: 1})
+					continue
+				}
 			}
 		}
 		result.addIssue(row.Tap.ID, "unqualified_transfer")

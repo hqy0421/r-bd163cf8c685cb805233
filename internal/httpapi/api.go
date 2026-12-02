@@ -31,6 +31,7 @@ func New(store *ledger.Store, now func() time.Time) http.Handler {
 	mux.HandleFunc("GET /catalog", a.getCatalog)
 	mux.HandleFunc("PUT /catalog/aliases", a.putAlias)
 	mux.HandleFunc("PUT /catalog/runs", a.putRun)
+	mux.HandleFunc("PUT /catalog/passages", a.putPassage)
 	mux.HandleFunc("POST /taps", a.addTap)
 	mux.HandleFunc("GET /taps/{id}", a.getTap)
 	mux.HandleFunc("GET /journeys/{card}", a.journeys)
@@ -133,6 +134,21 @@ func (a *API) putRun(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (a *API) putPassage(w http.ResponseWriter, r *http.Request) {
+	var passage catalog.Passage
+	if !decode(w, r, &passage) {
+		return
+	}
+	if a.update(w, func(s *ledger.State) (bool, error) {
+		if err := s.Catalog.PutPassage(passage); err != nil {
+			return false, problem{http.StatusBadRequest, err.Error()}
+		}
+		return true, nil
+	}) {
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 func (a *API) addTap(w http.ResponseWriter, r *http.Request) {
 	var tap events.Tap
 	if !decode(w, r, &tap) {
@@ -178,7 +194,7 @@ func (a *API) getTap(w http.ResponseWriter, r *http.Request) {
 func (a *API) journeys(w http.ResponseWriter, r *http.Request) {
 	if s, ok := a.read(w); ok {
 		rows := events.Ordered(s.Catalog, s.Taps, r.PathValue("card"))
-		write(w, http.StatusOK, journey.Build(rows))
+		write(w, http.StatusOK, journey.Build(s.Catalog, rows))
 	}
 }
 
@@ -209,7 +225,7 @@ func cycleOf(w http.ResponseWriter, r *http.Request) (string, bool) {
 
 func buildReport(s ledger.State, cycle string) (clearing.Report, error) {
 	rows := events.Ordered(s.Catalog, s.Taps, "")
-	report, err := clearing.Preview(s.FirstCycle, cycle, s.Revision, rows, s.Closed)
+	report, err := clearing.Preview(s.FirstCycle, cycle, s.Revision, s.Catalog, rows, s.Closed)
 	if errors.Is(err, clearing.ErrOutOfSequence) {
 		return report, problem{http.StatusConflict, err.Error()}
 	}

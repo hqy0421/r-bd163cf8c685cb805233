@@ -27,14 +27,32 @@ type Run struct {
 	Stops   []string  `json:"stops"`
 }
 
+// Passage is an approved one-way walking link between two stops at a hub.
+// It is usable only once its effective time has arrived at the alighting
+// instant, and only while the boarding follows the alighting by at most
+// MaxMinutes.
+type Passage struct {
+	FromStop   string    `json:"from_stop"`
+	ToStop     string    `json:"to_stop"`
+	From       time.Time `json:"from"`
+	MaxMinutes int       `json:"max_minutes"`
+}
+
 type Catalog struct {
-	Aliases map[string][]Alias `json:"aliases"`
-	Runs    map[string]Run     `json:"runs"`
+	Aliases  map[string][]Alias   `json:"aliases"`
+	Runs     map[string]Run       `json:"runs"`
+	Passages map[string][]Passage `json:"passages"`
 }
 
 func New() Catalog {
-	return Catalog{Aliases: make(map[string][]Alias), Runs: make(map[string]Run)}
+	return Catalog{
+		Aliases:  make(map[string][]Alias),
+		Runs:     make(map[string]Run),
+		Passages: make(map[string][]Passage),
+	}
 }
+
+func passageKey(from, to string) string { return from + "\x00" + to }
 
 func ServiceDay(at time.Time) string {
 	return at.In(operatingZone).Add(-4 * time.Hour).Format(time.DateOnly)
@@ -67,6 +85,40 @@ func (c Catalog) Resolve(code string, at time.Time) (string, bool) {
 		return "", false
 	}
 	return history[i-1].Stop, true
+}
+
+// PutPassage publishes a one-way walking passage. Equal direction and start
+// replace the previous record, mirroring alias publication.
+func (c *Catalog) PutPassage(p Passage) error {
+	if p.FromStop == "" || p.ToStop == "" || p.From.IsZero() ||
+		p.FromStop == p.ToStop || p.MaxMinutes <= 0 || p.MaxMinutes > 24*60 {
+		return errors.New("passage requires two distinct stops, an effective time and 1–1440 admitted minutes")
+	}
+	if c.Passages == nil {
+		c.Passages = make(map[string][]Passage)
+	}
+	p.From = p.From.UTC()
+	key := passageKey(p.FromStop, p.ToStop)
+	history := c.Passages[key]
+	i := sort.Search(len(history), func(i int) bool { return !history[i].From.Before(p.From) })
+	if i < len(history) && history[i].From.Equal(p.From) {
+		history[i] = p
+	} else {
+		history = slices.Insert(history, i, p)
+	}
+	c.Passages[key] = history
+	return nil
+}
+
+// PassageAt reports the one-way passage from -> to that is already effective
+// at the given instant. Callers then apply the passage's admitted minutes.
+func (c Catalog) PassageAt(from, to string, at time.Time) (Passage, bool) {
+	history := c.Passages[passageKey(from, to)]
+	i := sort.Search(len(history), func(i int) bool { return history[i].From.After(at) })
+	if i == 0 {
+		return Passage{}, false
+	}
+	return history[i-1], true
 }
 
 func (c *Catalog) PutRun(r Run) error {

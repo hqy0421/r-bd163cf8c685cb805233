@@ -84,6 +84,10 @@ func fixedNow() time.Time {
 	return time.Date(2026, 2, 2, 3, 0, 0, 0, time.UTC)
 }
 
+func localTime(day, hour, minute int) time.Time {
+	return time.Date(2026, 2, day, hour, minute, 0, 0, time.FixedZone("UTC+08", 8*60*60))
+}
+
 func TestMonthEndLateAlightAndRestart(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "state.json")
 	h := httpapi.New(open(t, file), fixedNow)
@@ -159,6 +163,91 @@ func TestCatalogCorrectionReplaysUnchangedTap(t *testing.T) {
 	request(t, h, step{Method: "PUT", Path: "/catalog/runs", Body: payload}, http.StatusNoContent)
 	after := parse[clearing.Report](t, request(t, h, steps[8], http.StatusOK))
 	check(t, "after correction", after.Totals, clearing.Allocation{"cedar": 500})
+}
+
+func TestLatePassageRedistributesIntoOpenCycleOnly(t *testing.T) {
+	h := httpapi.New(open(t, filepath.Join(t.TempDir(), "state.json")), fixedNow)
+	payload := func(t *testing.T, value any) json.RawMessage {
+		t.Helper()
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+
+	// First leg on Alder ends at "junction"; the zero-paid second leg boards at
+	// the different stop "annex" and alights at "south" on Birch. A run starts
+	// before 04:00, so both legs belong to January's operating month.
+	put := []step{
+		{Method: "PUT", Path: "/catalog/aliases", Body: payload(t, catalog.Alias{Code: "r-n", Stop: "north", From: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)})},
+		{Method: "PUT", Path: "/catalog/aliases", Body: payload(t, catalog.Alias{Code: "r-j", Stop: "junction", From: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)})},
+		{Method: "PUT", Path: "/catalog/aliases", Body: payload(t, catalog.Alias{Code: "r-a", Stop: "annex", From: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)})},
+		{Method: "PUT", Path: "/catalog/aliases", Body: payload(t, catalog.Alias{Code: "r-s", Stop: "south", From: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)})},
+		{Method: "PUT", Path: "/catalog/runs", Body: payload(t, catalog.Run{ID: "A-0131", Route: "N7", Carrier: "alder", Vehicle: "N27", Start: localTime(1, 3, 20), End: localTime(1, 3, 55), Stops: []string{"north", "quay", "junction"}})},
+		{Method: "PUT", Path: "/catalog/runs", Body: payload(t, catalog.Run{ID: "B-0201", Route: "S4", Carrier: "birch", Vehicle: "S42", Start: localTime(1, 4, 5), End: localTime(1, 4, 30), Stops: []string{"annex", "south"}})},
+		{Method: "POST", Path: "/taps", Body: payload(t, events.Tap{ID: "north-board", Card: "c1", RunID: "A-0131", Vehicle: "N27", Reader: "N27-front", Code: "r-n", At: localTime(1, 3, 32), Kind: events.Board, Paid: 500})},
+		{Method: "POST", Path: "/taps", Body: payload(t, events.Tap{ID: "north-alight", Card: "c1", RunID: "A-0131", Vehicle: "N27", Reader: "N27-rear", Code: "r-j", At: localTime(1, 3, 50), Kind: events.Alight})},
+		{Method: "POST", Path: "/taps", Body: payload(t, events.Tap{ID: "annex-board", Card: "c1", RunID: "B-0201", Vehicle: "S42", Reader: "S42-front", Code: "r-a", At: localTime(1, 4, 8), Kind: events.Board})},
+		{Method: "POST", Path: "/taps", Body: payload(t, events.Tap{ID: "south-alight", Card: "c1", RunID: "B-0201", Vehicle: "S42", Reader: "S42-rear", Code: "r-s", At: localTime(1, 4, 24), Kind: events.Alight})},
+	}
+	for _, s := range put[:6] {
+		request(t, h, s, http.StatusNoContent)
+	}
+	for _, s := range put[6:] {
+		request(t, h, s, http.StatusCreated)
+	}
+
+	// Without a passage the different-stop board cannot continue, so January
+	// posts the paid leg alone.
+	jan := parse[clearing.Report](t, request(t, h, step{Method: "GET", Path: "/cycles/2026-01/preview"}, http.StatusOK))
+	check(t, "January posts the paid leg alone", jan.Totals, clearing.Allocation{"alder": 500})
+	closeJan := step{Method: "POST", Path: "/cycles/2026-01/close"}
+	frozen := request(t, h, closeJan, http.StatusOK)
+
+	// Backfill the passage after the close. It was effective before the alight,
+	// so the old journey may now reach the second leg.
+	request(t, h, step{Method: "PUT", Path: "/catalog/passages", Body: payload(t, catalog.Passage{
+		FromStop: "junction", ToStop: "annex", From: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC), MaxMinutes: 60,
+	})}, http.StatusNoContent)
+
+	feb := parse[clearing.Report](t, request(t, h, step{Method: "GET", Path: "/cycles/2026-02/preview"}, http.StatusOK))
+	check(t, "redistribution lands in February", feb.Totals, clearing.Allocation{"alder": -167, "birch": 167})
+	check(t, "total does not increase", sum(feb.Totals), int64(0))
+	if len(feb.Postings) != 1 || feb.Postings[0].OriginCycle != "2026-01" {
+		t.Fatalf("expected one January-origin posting: %+v", feb.Postings)
+	}
+	check(t, "closed receipt is unchanged", string(request(t, h, step{Method: "GET", Path: "/cycles/2026-01"}, http.StatusOK)), string(frozen))
+
+	request(t, h, step{Method: "POST", Path: "/cycles/2026-02/close"}, http.StatusOK)
+	mar := parse[clearing.Report](t, request(t, h, step{Method: "GET", Path: "/cycles/2026-03/preview"}, http.StatusOK))
+	check(t, "no repeated adjustment", len(mar.Postings), 0)
+}
+
+func sum(a clearing.Allocation) int64 {
+	var total int64
+	for _, amount := range a {
+		total += amount
+	}
+	return total
+}
+
+func TestPassageRequiresDistinctDirectionAndStart(t *testing.T) {
+	h := httpapi.New(open(t, filepath.Join(t.TempDir(), "state.json")), fixedNow)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	bad := []catalog.Passage{
+		{FromStop: "east", ToStop: "east", From: start, MaxMinutes: 20},
+		{FromStop: "", ToStop: "west", From: start, MaxMinutes: 20},
+		{FromStop: "east", ToStop: "west", MaxMinutes: 20},
+		{FromStop: "east", ToStop: "west", From: start, MaxMinutes: 0},
+	}
+	for _, p := range bad {
+		payload, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request(t, h, step{Method: "PUT", Path: "/catalog/passages", Body: payload}, http.StatusBadRequest)
+	}
 }
 
 func TestConflictingRetransmissionLeavesOriginal(t *testing.T) {

@@ -58,8 +58,13 @@ func Open(path, firstCycle string) (*Store, error) {
 		return nil, fmt.Errorf("read ledger: %w", err)
 	}
 	if s.state.Format != formatVersion || s.state.FirstCycle != firstCycle ||
-		s.state.Catalog.Aliases == nil || s.state.Catalog.Runs == nil || s.state.Taps == nil || s.state.Closed == nil {
+		s.state.Catalog.Aliases == nil || s.state.Catalog.Runs == nil ||
+		s.state.Taps == nil || s.state.Closed == nil {
 		return nil, errors.New("ledger format, first cycle or required sections do not match")
+	}
+	// Ledgers written before passages existed simply carry none.
+	if s.state.Catalog.Passages == nil {
+		s.state.Catalog.Passages = make(map[string][]catalog.Passage)
 	}
 	expected := firstCycle
 	for _, snapshot := range s.state.Closed {
